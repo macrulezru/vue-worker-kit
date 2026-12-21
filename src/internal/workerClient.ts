@@ -2,12 +2,12 @@ import { WorkerError, workerErrorFromSerialized } from '../errors'
 import { isDevMode } from './isDevMode'
 import { findReactivePath, unwrapInput } from './unwrap'
 import type { UnwrapMode } from '../types'
-import type { WorkerLike, WorkerToMainMessage } from '../protocol'
+import type { ReadyMessage, WorkerLike, WorkerToMainMessage } from '../protocol'
 
 interface PendingRequest {
   resolve(output: unknown): void
   reject(error: unknown): void
-  onProgress?: (value: number) => void
+  onProgress?: (value: number, item?: number) => void
   onChunk?: (chunk: unknown) => void
   /** Synthetic error created at the `run()` call site — becomes `WorkerError.cause` on failure. */
   callSiteError: Error
@@ -19,13 +19,14 @@ interface PendingRequest {
 export interface SendOptions {
   op?: string
   unwrap?: UnwrapMode
+  batch?: boolean
 }
 
 export interface WorkerClient {
   send(
     input: unknown,
     transfer: Transferable[] | undefined,
-    onProgress?: (value: number) => void,
+    onProgress?: (value: number, item?: number) => void,
     onChunk?: (chunk: unknown) => void,
     sendOptions?: SendOptions,
   ): {
@@ -35,6 +36,8 @@ export interface WorkerClient {
   cancel(id: number, reason?: unknown): void
   /** Rejects every still-pending request (used when the underlying worker is terminated). */
   dispose(reason: unknown): void
+  /** Resolves when the worker posts `ready` (after `init`). Rejects if `init` failed. */
+  whenReady(): Promise<void>
 }
 
 /**
@@ -49,14 +52,37 @@ export interface WorkerClient {
 export function createWorkerClient(worker: WorkerLike, onCrash?: () => void): WorkerClient {
   let nextId = 1
   const pending = new Map<number, PendingRequest>()
+  let readyResolve: () => void = () => {}
+  let readyReject: (error: unknown) => void = () => {}
+  const ready = new Promise<void>((resolve, reject) => {
+    readyResolve = resolve
+    readyReject = reject
+  })
+  // `init` can fail before anyone calls `whenReady()`. A handler here keeps that rejection
+  // from becoming unhandled; `whenReady()` still surfaces it to the caller.
+  ready.catch(() => {})
 
-  worker.onmessage = (event: MessageEvent<WorkerToMainMessage>) => {
+  function crash(message: string): void {
+    const callSiteError = new Error('Worker crashed')
+    const err = new WorkerError(message, { cause: callSiteError })
+    for (const entry of pending.values()) entry.reject(err)
+    pending.clear()
+    onCrash?.()
+  }
+
+  worker.onmessage = (event: MessageEvent<WorkerToMainMessage | ReadyMessage>) => {
     const msg = event.data
+    if (msg.type === 'ready') {
+      if (msg.error)
+        readyReject(workerErrorFromSerialized(msg.error, new Error('Worker init failed')))
+      else readyResolve()
+      return
+    }
     const entry = pending.get(msg.id)
     if (!entry) return
 
     if (msg.type === 'progress') {
-      entry.onProgress?.(msg.value)
+      entry.onProgress?.(msg.value, msg.item)
       return
     }
 
@@ -84,17 +110,16 @@ export function createWorkerClient(worker: WorkerLike, onCrash?: () => void): Wo
   }
 
   worker.onerror = (event: ErrorEvent) => {
-    const callSiteError = new Error('Worker crashed')
-    const err = new WorkerError(event.message || 'Worker crashed', { cause: callSiteError })
-    for (const entry of pending.values()) entry.reject(err)
-    pending.clear()
-    onCrash?.()
+    crash(event.message || 'Worker crashed')
+  }
+  worker.onmessageerror = () => {
+    crash('Worker message could not be deserialized')
   }
 
   function send(
     input: unknown,
     transfer: Transferable[] | undefined,
-    onProgress?: (value: number) => void,
+    onProgress?: (value: number, item?: number) => void,
     onChunk?: (chunk: unknown) => void,
     sendOptions: SendOptions = {},
   ): { id: number; promise: Promise<unknown> } {
@@ -111,12 +136,13 @@ export function createWorkerClient(worker: WorkerLike, onCrash?: () => void): Wo
       // Reactive proxies (a ref/reactive `.value` passed straight from a component) aren't
       // structured-cloneable — postMessage would throw DataCloneError on the Proxy itself,
       // even though the underlying plain data is perfectly serializable.
-      const message: { type: 'run'; id: number; input: unknown; op?: string } = {
+      const message: { type: 'run'; id: number; input: unknown; op?: string; batch?: boolean } = {
         type: 'run',
         id,
         input: unwrapInput(input, sendOptions.unwrap ?? 'shallow'),
       }
       if (sendOptions.op !== undefined) message.op = sendOptions.op
+      if (sendOptions.batch) message.batch = true
       worker.postMessage(message, transfer ?? [])
     } catch (cause) {
       pending.delete(id)
@@ -148,5 +174,9 @@ export function createWorkerClient(worker: WorkerLike, onCrash?: () => void): Wo
     pending.clear()
   }
 
-  return { send, cancel, dispose }
+  function whenReady(): Promise<void> {
+    return ready
+  }
+
+  return { send, cancel, dispose, whenReady }
 }

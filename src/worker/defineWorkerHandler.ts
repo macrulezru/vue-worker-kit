@@ -21,12 +21,24 @@ export interface WorkerContext {
    */
   transfer(...transferables: Transferable[]): void
   /**
-   * Sends a chunk of results for streaming mode. Chunks are accumulated in `chunks.value` on the
-   * main thread and can be consumed incrementally without waiting for the full result.
+   * Sends a chunk for streaming mode. Pass `transfer` to move ArrayBuffers instead of cloning
+   * them; those objects must not be used again on the worker side afterwards.
    */
-  reportChunk(chunk: unknown): void
+  reportChunk(chunk: unknown, transfer?: Transferable[]): void
   throwIfAborted(): void
   yield(): Promise<void>
+}
+
+/** Context handed to `init`. There is no request yet, so progress and chunks are not available. */
+export interface WorkerInitContext {
+  readonly signal: AbortSignal
+  throwIfAborted(): void
+  yield(): Promise<void>
+}
+
+export interface WorkerHandlerOptions {
+  /** Runs once when the worker starts, before any `run` message is handled. */
+  init?: (ctx: WorkerInitContext) => unknown
 }
 
 /**
@@ -134,13 +146,43 @@ export interface WorkerProtocolHandle {
 export function attachWorkerProtocol<In, Out>(
   handler: WorkerHandlerFn<In, Out> | WorkerOperationMap,
   scope: WorkerScopeLike = self as unknown as WorkerScopeLike,
+  options: WorkerHandlerOptions = {},
 ): WorkerProtocolHandle {
   const controllers = new Map<number, AbortController>()
+  const initController = new AbortController()
   const dispatch = createDispatcher(
     handler as WorkerHandlerFn<unknown, unknown> | WorkerOperationMap,
   )
+  let initFailed: ReturnType<typeof serializeError> | undefined
 
-  scope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
+  const initGate = Promise.resolve().then(async () => {
+    if (!options.init) return
+    const ctx: WorkerInitContext = {
+      signal: initController.signal,
+      throwIfAborted() {
+        if (initController.signal.aborted) throw toAbortError(initController.signal.reason)
+      },
+      async yield() {
+        await yieldToEventLoop()
+        if (initController.signal.aborted) throw toAbortError(initController.signal.reason)
+      },
+    }
+    await options.init(ctx)
+  })
+
+  if (options.init) {
+    initGate.then(
+      () => {
+        scope.postMessage({ type: 'ready' })
+      },
+      (err) => {
+        initFailed = serializeError(err)
+        scope.postMessage({ type: 'ready', error: initFailed })
+      },
+    )
+  }
+
+  function handleMessage(event: MessageEvent<MainToWorkerMessage>): void {
     const msg = event.data
 
     if (msg.type === 'cancel') {
@@ -152,6 +194,11 @@ export function attachWorkerProtocol<In, Out>(
     // this build doesn't know about yet) must be ignored here, not misread as a run request —
     // it would otherwise invoke the handler with `input: undefined` under a bogus `id`.
     if (msg.type !== 'run') return
+
+    if (initFailed) {
+      scope.postMessage({ type: 'error', id: msg.id, error: initFailed })
+      return
+    }
 
     const controller = new AbortController()
     controllers.set(msg.id, controller)
@@ -165,8 +212,8 @@ export function attachWorkerProtocol<In, Out>(
       transfer(...transferables) {
         outgoingTransfer.push(...transferables)
       },
-      reportChunk(chunk) {
-        scope.postMessage({ type: 'chunk', id: msg.id, chunk })
+      reportChunk(chunk, transfer) {
+        scope.postMessage({ type: 'chunk', id: msg.id, chunk }, transfer?.length ? transfer : [])
       },
       throwIfAborted() {
         if (controller.signal.aborted) throw toAbortError(controller.signal.reason)
@@ -178,7 +225,26 @@ export function attachWorkerProtocol<In, Out>(
     }
 
     Promise.resolve()
-      .then(() => dispatch(msg.op, msg.input, ctx))
+      .then(async () => {
+        if (!msg.batch) return dispatch(msg.op, msg.input, ctx)
+        if (!Array.isArray(msg.input)) {
+          throw new WorkerHandlerError('A batched run expects an array input.', {
+            code: 'BAD_BATCH',
+          })
+        }
+        const outputs: unknown[] = []
+        for (let index = 0; index < msg.input.length; index++) {
+          ctx.throwIfAborted()
+          outputs.push(await dispatch(msg.op, msg.input[index], ctx))
+          scope.postMessage({
+            type: 'progress',
+            id: msg.id,
+            value: (index + 1) / msg.input.length,
+            item: index,
+          })
+        }
+        return outputs
+      })
       .then((output) => {
         controllers.delete(msg.id)
         // Unthrottled, unlike ctx.reportProgress — a handler that only reports progress at
@@ -194,8 +260,16 @@ export function attachWorkerProtocol<In, Out>(
       })
   }
 
+  scope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
+    void initGate.then(
+      () => handleMessage(event),
+      () => handleMessage(event),
+    )
+  }
+
   return {
     abortAll(reason) {
+      initController.abort(reason)
       for (const controller of controllers.values()) controller.abort(reason)
     },
   }
@@ -219,6 +293,7 @@ export function attachWorkerProtocol<In, Out>(
 export function attachSharedWorkerProtocol<In, Out>(
   handler: WorkerHandlerFn<In, Out> | WorkerOperationMap,
   scope: SharedWorkerScopeLike = self as unknown as SharedWorkerScopeLike,
+  options: WorkerHandlerOptions = {},
 ): void {
   const ports = new Set<MessagePortLike>()
 
@@ -236,7 +311,7 @@ export function attachSharedWorkerProtocol<In, Out>(
       postMessage: (message, transfer) => port.postMessage(message, transfer),
       onmessage: null,
     }
-    const protocol = attachWorkerProtocol(handler, portScope)
+    const protocol = attachWorkerProtocol(handler, portScope, options)
 
     port.onmessage = (messageEvent: MessageEvent<MainToWorkerMessage>) => {
       if (messageEvent.data.type === 'disconnect') {
@@ -264,22 +339,24 @@ export function attachSharedWorkerProtocol<In, Out>(
  */
 export function defineWorkerHandler<In, Out>(
   handler: WorkerHandlerFn<In, Out>,
+  options?: WorkerHandlerOptions,
 ): WorkerHandlerModule<In, Out> {
   if (isSharedWorkerScope()) {
-    attachSharedWorkerProtocol(handler)
+    attachSharedWorkerProtocol(handler, undefined, options)
   } else if (isDedicatedWorkerScope()) {
-    attachWorkerProtocol(handler)
+    attachWorkerProtocol(handler, undefined, options)
   }
   return {} as WorkerHandlerModule<In, Out>
 }
 
 export function defineWorkerOperations<const Ops extends WorkerOperationMap>(
   operations: Ops,
+  options?: WorkerHandlerOptions,
 ): WorkerOperationsModule<Ops> {
   if (isSharedWorkerScope()) {
-    attachSharedWorkerProtocol(operations)
+    attachSharedWorkerProtocol(operations, undefined, options)
   } else if (isDedicatedWorkerScope()) {
-    attachWorkerProtocol(operations)
+    attachWorkerProtocol(operations, undefined, options)
   }
   return {} as WorkerOperationsModule<Ops>
 }

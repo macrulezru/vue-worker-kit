@@ -74,6 +74,17 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError'
 }
 
+export function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'TimeoutError'
+}
+
+export function createTimeoutError(ms: number): WorkerError {
+  return new WorkerError(`Worker run timed out after ${ms}ms`, {
+    name: 'TimeoutError',
+    code: 'TIMEOUT',
+  })
+}
+
 export function isSupersededError(err: unknown): boolean {
   return isAbortError(err) && (err as { reason?: unknown }).reason === WORKER_SUPERSEDED
 }

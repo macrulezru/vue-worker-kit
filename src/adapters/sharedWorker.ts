@@ -24,6 +24,8 @@ export interface UseSharedWorkerOptions
   extends RetryStrategyOptions, StreamingOptions, UnwrapOptions, ConcurrencyOptions {
   /** Cache options for memoization. */
   cache?: UseWorkerCacheOptions
+  /** Wait for `init` to finish (`ready`) before warmup and each run. See `UseWorkerOptions.ready`. */
+  ready?: boolean
 }
 
 export interface UseSharedWorkerCommon {
@@ -86,7 +88,13 @@ export function useSharedWorker<TModule>(
       onmessage: null,
       onerror: null,
     }
-    client = createWorkerClient(portLike)
+    activeWorker.onerror = (event) => {
+      portLike.onerror?.(event)
+    }
+    client = createWorkerClient(portLike, () => {
+      worker = null
+      client = null
+    })
 
     worker.port.onmessage = (event: MessageEvent<SharedWorkerToMainMessage>) => {
       if (event.data.type === 'portCount') {
@@ -109,6 +117,11 @@ export function useSharedWorker<TModule>(
     cache: options.cache,
     streaming: options.streaming,
     unwrap: options.unwrap,
+    prepareClient: options.ready
+      ? async () => {
+          await ensureClient().whenReady()
+        }
+      : undefined,
   })
 
   function call(name: string, input: unknown, runOptions: RunOptions = {}): Promise<unknown> {

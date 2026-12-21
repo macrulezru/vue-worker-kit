@@ -12,8 +12,9 @@ export interface RunOptions {
   transfer?: Transferable[]
   signal?: AbortSignal
   /** Per-run progress reporting — see `WorkerContext.reportProgress`. Called in addition to the
-   *  shared `progress` ref of `useWorker()`/`useSharedWorker()`, and as the only channel for pool tasks. */
-  onProgress?: (value: number) => void
+   *  shared `progress` ref of `useWorker()`/`useSharedWorker()`, and as the only channel for pool tasks.
+   *  `item` is set for a batched run and is the index inside that batch. */
+  onProgress?: (value: number, item?: number) => void
   /** Per-run streamed chunks — see `WorkerContext.reportChunk`. Called in addition to the shared
    *  `chunks` ref (which is gated by the `streaming` option), and as the only channel for pool tasks. */
   onChunk?: (chunk: unknown) => void
@@ -21,6 +22,13 @@ export interface RunOptions {
   op?: string
   hardCancelOnAbort?: boolean
   affinity?: string | number
+  /** Abort the run after this many milliseconds. Not retried. */
+  timeout?: number
+  /**
+   * Treat `input` as an array and run the handler once per element inside one message.
+   * `pool.map({ batchSize })` sets this. A hand-written `run()` can too.
+   */
+  batch?: boolean
 }
 
 export interface WorkerMapOptions<T = unknown> {
@@ -36,6 +44,14 @@ export interface WorkerMapOptions<T = unknown> {
   onChunk?: (chunk: unknown) => void
   hardCancelOnAbort?: boolean
   unwrap?: UnwrapMode
+  /** Pack this many items into one worker message. Default `1` (one message per item). */
+  batchSize?: number
+  /** After the first item rejects, abort every other item still queued or running. */
+  abortRestOnError?: boolean
+  /** Progress for one item. `index` is the position in the `map()` input array. */
+  onItemProgress?: (index: number, value: number) => void
+  /** Applied to every item, same meaning as `RunOptions.timeout`. */
+  timeout?: number
 }
 
 export interface UseWorkerCacheOptions {
@@ -43,6 +59,12 @@ export interface UseWorkerCacheOptions {
   cache?: 'lru'
   /** Maximum cache size. Default `50`. */
   maxCacheSize?: number
+  /**
+   * Cache key. Default is `JSON.stringify` of the input (and the operation name).
+   * Return a stable string. When the default serializer throws, the result is not cached
+   * and the run still proceeds.
+   */
+  key?: (input: unknown, op?: string) => string
 }
 
 export interface RetryStrategyOptions {
@@ -53,8 +75,11 @@ export interface RetryStrategyOptions {
 }
 
 export interface StreamingOptions {
-  /** Enable streaming mode with chunked results. */
-  streaming?: boolean
+  /**
+   * Enable streaming mode with chunked results.
+   * `highWaterMark` keeps only the last N chunks (a ring). Omit it to keep every chunk.
+   */
+  streaming?: boolean | { highWaterMark?: number }
 }
 
 export interface UnwrapOptions {
@@ -111,7 +136,7 @@ export interface WorkerOperationsCaller<Ops extends WorkerOperationMap> {
 
 export type IsOperationsModule<T> = [WorkerModuleOperations<T>] extends [never] ? false : true
 
-/** Simple hash function for cache keys */
-export function createCacheKey(input: unknown): string {
-  return JSON.stringify(input)
+/** Default cache key. Throws on values `JSON.stringify` cannot handle (BigInt, cycles). */
+export function createCacheKey(input: unknown, op?: string): string {
+  return op === undefined ? JSON.stringify(input) : JSON.stringify([op, input])
 }
