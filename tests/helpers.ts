@@ -3,6 +3,7 @@ import {
   attachWorkerProtocol,
   type WorkerHandlerFn,
   type WorkerHandlerModule,
+  type WorkerHandlerOptions,
   type WorkerOperationMap,
   type WorkerOperationsModule,
 } from '../src/worker/defineWorkerHandler'
@@ -17,6 +18,8 @@ export type OperationsFixtureModule<Ops extends WorkerOperationMap> = {
 
 export interface TestWorkerHooks {
   onTerminate?: () => void
+  /** Forwarded to `attachWorkerProtocol` (`init`, and anything else added later). */
+  handlerOptions?: WorkerHandlerOptions
 }
 
 /**
@@ -39,7 +42,7 @@ export function createTestWorker<In, Out>(
     },
   }
 
-  attachWorkerProtocol(handler, workerScope)
+  attachWorkerProtocol(handler, workerScope, hooks.handlerOptions)
 
   const fakeWorker = {
     onmessage: null as ((event: MessageEvent) => void) | null,

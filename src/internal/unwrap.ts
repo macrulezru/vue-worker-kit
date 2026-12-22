@@ -35,9 +35,30 @@ function unwrapDeep(value: unknown, seen: Map<object, unknown>, depth: number): 
   return copy
 }
 
+function containsProxy(value: unknown, seen: WeakSet<object>, depth: number): boolean {
+  if (typeof value !== 'object' || value === null) return false
+  if (isProxy(value)) return true
+  if (!isPlainContainer(value) || seen.has(value) || depth > MAX_UNWRAP_DEPTH) return false
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      if (containsProxy(value[index], seen, depth + 1)) return true
+    }
+    return false
+  }
+  for (const key of Object.keys(value)) {
+    if (containsProxy((value as Record<string, unknown>)[key], seen, depth + 1)) return true
+  }
+  return false
+}
+
 export function unwrapInput(input: unknown, mode: UnwrapMode): unknown {
-  if (mode === 'deep') return unwrapDeep(input, new Map(), 0)
-  return toRaw(input)
+  const raw = toRaw(input)
+  if (mode !== 'deep') return raw
+  // A plain tree has nothing to strip. Copying it here only to have postMessage copy it
+  // again is pure main-thread work — the thing this library exists to avoid.
+  if (!containsProxy(raw, new WeakSet(), 0)) return raw
+  return unwrapDeep(raw, new Map(), 0)
 }
 
 export function findReactivePath(input: unknown): string | undefined {

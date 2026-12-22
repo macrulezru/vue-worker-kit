@@ -31,6 +31,8 @@ export {
   type WorkerHandlerErrorOptions,
   type WorkerHandlerFn,
   type WorkerHandlerModule,
+  type WorkerHandlerOptions,
+  type WorkerInitContext,
   type WorkerOperationMap,
   type WorkerOperationsModule,
 } from './worker/defineWorkerHandler'
@@ -59,7 +61,9 @@ export {
   WORKER_SUPERSEDED,
   WorkerError,
   WorkerUnavailableError,
+  createTimeoutError,
   isSupersededError,
+  isTimeoutError,
   type WorkerErrorCause,
   type WorkerErrorOptions,
 } from './errors'

@@ -28,6 +28,8 @@ describe('package root barrel (src/index.ts)', () => {
       'WorkerHandlerError',
       'WORKER_SUPERSEDED',
       'isSupersededError',
+      'isTimeoutError',
+      'createTimeoutError',
     ] as const
 
     for (const name of expectedRuntimeExports) {

@@ -103,12 +103,12 @@ describe('createWorkerPool', () => {
     expect(createCount).toBe(3)
   })
 
-  test('size defaults to navigator.hardwareConcurrency when not specified', () => {
+  test('size defaults to one less than navigator.hardwareConcurrency, and at least 1', () => {
     const pool = createWorkerPool<FixtureModule<undefined, number>>(
       () => createTestWorker(() => 1),
       {},
     )
-    expect(pool.size).toBe(navigator.hardwareConcurrency)
+    expect(pool.size).toBe(Math.max(1, navigator.hardwareConcurrency - 1))
     expect(pool.size).toBeGreaterThan(0)
   })
 

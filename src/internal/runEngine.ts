@@ -4,12 +4,21 @@ import {
   WORKER_SUPERSEDED,
   WorkerError,
   WorkerUnavailableError,
+  createTimeoutError,
   isAbortError,
+  isTimeoutError,
   toAbortError,
 } from '../errors'
 import type { ActivityBus } from './activityBus'
+import { createResultCache, defaultCacheKey } from './resultCache'
 import type { WorkerClient } from './workerClient'
-import type { RunOptions, UnwrapMode, UseWorkerCacheOptions, WorkerConcurrency } from '../types'
+import type {
+  RunOptions,
+  StreamingOptions,
+  UnwrapMode,
+  UseWorkerCacheOptions,
+  WorkerConcurrency,
+} from '../types'
 
 export interface RunEngineOptions {
   getClient(): WorkerClient
@@ -18,10 +27,12 @@ export interface RunEngineOptions {
   retries?: number
   retryDelay?: (attempt: number) => number
   cache?: UseWorkerCacheOptions
-  streaming?: boolean
+  streaming?: StreamingOptions['streaming']
   unwrap?: UnwrapMode
   hardCancel?: () => void
   onSettled?: () => void
+  /** Awaited before each attempt. Used to wait for worker `init` when `ready` is set. */
+  prepareClient?: () => Promise<void>
 }
 
 export interface RunEngine {
@@ -48,20 +59,30 @@ interface SerialEntry {
   cleanup(): void
 }
 
-function cacheKeyFor(input: unknown, op: string | undefined): string {
-  return op === undefined ? JSON.stringify(input) : JSON.stringify([op, input])
-}
-
 const HIDDEN_CHUNK_FLUSH_MS = 50
+
+function readStreaming(streaming: RunEngineOptions['streaming']): {
+  enabled: boolean
+  highWaterMark?: number
+} {
+  if (streaming === true) return { enabled: true }
+  if (streaming && typeof streaming === 'object') {
+    return { enabled: true, highWaterMark: streaming.highWaterMark }
+  }
+  return { enabled: false }
+}
 
 export function createRunEngine(options: RunEngineOptions): RunEngine {
   const mode = options.concurrency ?? 'parallel'
   const retries = options.retries ?? 0
   const retryDelay = options.retryDelay
-  const streaming = options.streaming ?? false
+  const streamingConfig = readStreaming(options.streaming)
+  const streaming = streamingConfig.enabled
+  const highWaterMark = streamingConfig.highWaterMark
   const defaultUnwrap = options.unwrap ?? 'shallow'
-  const cache = options.cache?.cache === 'lru' ? new Map<string, unknown>() : null
-  const maxCacheSize = options.cache?.maxCacheSize ?? 50
+  const cache =
+    options.cache?.cache === 'lru' ? createResultCache(options.cache.maxCacheSize ?? 50) : null
+  const cacheKeyFn = options.cache?.key
 
   const activeCount = ref(0)
   const isRunning = computed(() => activeCount.value > 0)
@@ -93,29 +114,10 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
     }
   }
 
-  function pruneCache(): void {
-    if (!cache || cache.size <= maxCacheSize) return
-    const keys = Array.from(cache.keys())
-    for (let i = 0; i < keys.length - maxCacheSize; i++) {
-      cache.delete(keys[i])
-    }
-  }
-
-  function getCachedResult(key: string): unknown | undefined {
+  function cacheKeyFor(input: unknown, op: string | undefined): string | undefined {
     if (!cache) return undefined
-    const result = cache.get(key)
-    if (result !== undefined) {
-      cache.delete(key)
-      cache.set(key, result)
-    }
-    return result
-  }
-
-  function setCachedResult(key: string, result: unknown): void {
-    if (!cache) return
-    cache.delete(key)
-    cache.set(key, result)
-    pruneCache()
+    if (cacheKeyFn) return cacheKeyFn(input, op)
+    return defaultCacheKey(input, op)
   }
 
   function makeHandle(runOptions: RunOptions): RunHandle {
@@ -146,12 +148,13 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
   }
 
   function runOnce(
+    handle: RunHandle,
     input: unknown,
     transfer: Transferable[] | undefined,
     signal: AbortSignal,
-    onProgress: (value: number) => void,
+    onProgress: (value: number, item?: number) => void,
     onChunk: ((chunk: unknown) => void) | undefined,
-    sendOptions: { op?: string; unwrap: UnwrapMode },
+    sendOptions: { op?: string; unwrap: UnwrapMode; batch?: boolean },
   ): Promise<unknown> {
     const activeClient = options.getClient()
     const { id, promise } = activeClient.send(input, transfer, onProgress, onChunk, sendOptions)
@@ -164,7 +167,16 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
     return new Promise((resolve, reject) => {
       const onAbort = (): void => {
         activeClient.cancel(id, signal.reason)
-        options.hardCancel?.()
+        // Terminating the thread kills every request on it. Only do that when this run is
+        // the last one still alive — a parallel sibling keeps the worker.
+        let othersLive = false
+        for (const candidate of handles) {
+          if (candidate !== handle && !candidate.controller.signal.aborted) {
+            othersLive = true
+            break
+          }
+        }
+        if (!othersLive) options.hardCancel?.()
         reject(toAbortError(signal.reason))
       }
       signal.addEventListener('abort', onAbort, { once: true })
@@ -185,7 +197,7 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
     handle: RunHandle,
     input: unknown,
     runOptions: RunOptions,
-    cacheKey: string | null,
+    cacheKey: string | undefined,
   ): Promise<unknown> {
     const signal = handle.controller.signal
     if (mode !== 'parallel') latestHandle = handle
@@ -198,27 +210,45 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
     options.activityBus.emit.taskStart()
 
     const accumulate = streaming && chunks !== undefined
-    const onProgress = (value: number): void => {
+    const onProgress = (value: number, item?: number): void => {
       if (isCurrent()) progress.value = value
-      runOptions.onProgress?.(value)
+      runOptions.onProgress?.(value, item)
     }
     const onChunk =
       accumulate || runOptions.onChunk
         ? (chunk: unknown): void => {
             if (accumulate && chunks && isCurrent()) {
               chunks.value.push(chunk)
+              if (
+                highWaterMark !== undefined &&
+                highWaterMark >= 0 &&
+                chunks.value.length > highWaterMark
+              ) {
+                chunks.value.splice(0, chunks.value.length - highWaterMark)
+              }
               scheduleChunkFlush()
             }
             runOptions.onChunk?.(chunk)
           }
         : undefined
-    const sendOptions = { op: runOptions.op, unwrap: runOptions.unwrap ?? defaultUnwrap }
+    const sendOptions = {
+      op: runOptions.op,
+      unwrap: runOptions.unwrap ?? defaultUnwrap,
+      batch: runOptions.batch,
+    }
 
     try {
       let attempt = 0
       for (;;) {
+        if (isCurrent()) {
+          progress.value = 0
+          if (chunks) chunks.value = []
+        }
         try {
+          if (options.prepareClient) await options.prepareClient()
+          if (signal.aborted) throw toAbortError(signal.reason)
           const result = await runOnce(
+            handle,
             input,
             runOptions.transfer,
             signal,
@@ -226,10 +256,13 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
             onChunk,
             sendOptions,
           )
-          if (cacheKey !== null) setCachedResult(cacheKey, result)
+          if (cacheKey !== undefined && cache) cache.set(cacheKey, result)
           return result
         } catch (err) {
-          if (isAbortError(err) || err instanceof WorkerUnavailableError) throw err
+          if (isAbortError(err) || isTimeoutError(err) || err instanceof WorkerUnavailableError) {
+            if (isTimeoutError(err) && err instanceof WorkerError) error.value = err
+            throw err
+          }
           if (attempt < retries) {
             attempt++
             if (retryDelay) {
@@ -295,18 +328,33 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
   }
 
   function runUnsafe(input: unknown, runOptions: RunOptions): Promise<unknown> {
+    if (retries > 0 && runOptions.transfer && runOptions.transfer.length > 0) {
+      throw new WorkerError(
+        'retries cannot be combined with transfer: the buffer is detached on the first send, so a later attempt would post a detached buffer.',
+        { code: 'RETRIES_WITH_TRANSFER' },
+      )
+    }
+
     if (mode === 'latest') supersedeAll()
 
-    const cacheKey = cache ? cacheKeyFor(input, runOptions.op) : null
-    if (cacheKey !== null) {
-      const cachedResult = getCachedResult(cacheKey)
-      if (cachedResult !== undefined) return Promise.resolve(cachedResult)
+    const cacheKey = cacheKeyFor(input, runOptions.op)
+    if (cache && cacheKey !== undefined) {
+      const cached = cache.get(cacheKey)
+      if (cached.hit) return Promise.resolve(cached.value)
     }
 
     const handle = makeHandle(runOptions)
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    if (runOptions.timeout !== undefined) {
+      const ms = runOptions.timeout
+      timeoutId = setTimeout(() => {
+        if (!handle.controller.signal.aborted) handle.controller.abort(createTimeoutError(ms))
+      }, ms)
+    }
     activeCount.value++
 
     const settle = (): void => {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
       releaseHandle(handle)
       if (latestHandle === handle) latestHandle = null
       activeCount.value--
@@ -327,10 +375,7 @@ export function createRunEngine(options: RunEngineOptions): RunEngine {
   }
 
   function cancel(): void {
-    for (const handle of Array.from(handles)) {
-      if (mode === 'parallel' && handle.external) continue
-      handle.controller.abort()
-    }
+    for (const handle of Array.from(handles)) handle.controller.abort()
   }
 
   return { run, cancel, activeCount, isRunning, progress, error, chunks }

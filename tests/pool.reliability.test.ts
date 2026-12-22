@@ -336,7 +336,11 @@ describe('pool — idle slots (K)', () => {
       { size: 3, idleTimeout: 80 },
     )
 
-    await pool.warmup()
+    // warmup() yields one frame between slots (setTimeout(0) here). Fake timers do not
+    // fire that on their own, so step the 0ms timers without also expiring idleTimeout.
+    const warming = pool.warmup()
+    await vi.advanceTimersByTimeAsync(1)
+    await warming
     expect(pool.stats.value.idle).toBe(3)
     vi.advanceTimersByTime(81)
     expect(controllers.every((controllable) => controllable.terminated)).toBe(true)

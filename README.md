@@ -9,7 +9,7 @@ Type-safe Web Worker composables for Vue 3 — `useWorker()`, a worker pool, and
 ## Features
 
 - **`useWorker()`** — type-safe composable wrapping a single Web Worker; input/output types inferred from `typeof import('./x.worker')`, no manual generics on either side
-- **`createWorkerPool()` / `useWorkerPool()`** — a lazily-grown pool (default size: `navigator.hardwareConcurrency`) for many small, independent tasks; `pool.run()`/`pool.map()` with bounded concurrency
+- **`createWorkerPool()` / `useWorkerPool()`** — a lazily-grown pool (default size: `max(1, navigator.hardwareConcurrency - 1)`, so one core stays with the UI; `4` during SSR) for many small, independent tasks; `pool.run()`/`pool.map()` with bounded concurrency, `batchSize`, and `abortRestOnError`
 - **`useWorkerComputed()`** — a `computed()` that recalculates inside a worker on every reactive source change; superseded/stale runs are discarded automatically via a generation number
 - **`useSharedWorker()`** — reuses one `SharedWorker` across every tab/window of the same origin, instead of one worker per tab
 - **`defineWorkerHandler()`** — worker-side helper that wires the run/cancel message protocol automatically; you only write the handler function
@@ -19,8 +19,8 @@ Type-safe Web Worker composables for Vue 3 — `useWorker()`, a worker pool, and
 - **Concurrency modes** — `parallel`, `latest` (a new run supersedes older ones) or `serial` (one by one, `cancel()` clears the queue)
 - **Typed operations** — `defineWorkerOperations()` + `call(name, input)`: several named operations in one worker, names and types inferred
 - **Errors with data** — `WorkerHandlerError` carries `code`, `details` and a `cause` chain to the main thread
-- **Retry with backoff** — `retries`/`retryDelay` options retry non-abort failures automatically, with a constant or attempt-based delay
-- **Memoization / result cache** — opt-in LRU cache keyed by `JSON.stringify(input)`, skips the worker round-trip entirely for a repeated input
+- **Retry with backoff** — `retries`/`retryDelay` options retry non-abort failures automatically, with a constant or attempt-based delay. A timeout is not retried. `retries` together with a non-empty `transfer` list fails immediately (`code: 'RETRIES_WITH_TRANSFER'`) instead of posting a detached buffer
+- **Memoization / result cache** — opt-in LRU cache. The default key is `JSON.stringify`; if that throws (BigInt, a cycle) the run still happens and is not cached. A custom `cache.key(input, op)` replaces it. Hits are structured-cloned, and a cached `undefined` is a hit
 - **Warmup** — pre-create a worker (or a whole pool) ahead of time to eliminate the ~50-200ms cold-start latency on the first real task
 - **Worker lifecycle management** — idle-timeout termination, scope-based auto-termination on `onScopeDispose` (no SPA-navigation leaks), lazily-created pool workers
 - **Devtools panel** — `vue-worker-kit/devtools`'s `<WorkerActivityPanel>` shows busy/idle counts, queue length, average task time, and recent errors — no `@vue/devtools-api` dependency
@@ -202,10 +202,12 @@ throw new WorkerHandlerError('Bad row', { code: 'E_ROW', details: { row: 7 } })
 
 ### More options
 
-- `run(input, { onProgress, onChunk })` — per-call callbacks next to the shared refs.
-- `unwrap: 'shallow' | 'deep'` — `'deep'` copies nested reactive proxies before posting; in dev a `DataCloneError` names the path to the first proxy.
-- `useWorkerComputed(factory, source, { worker, immediate, refresh })`.
-- Pool: `idleTimeout`, `hardCancelOnAbort` (also per call), `affinity` / `affinityMode`.
+- `run(input, { onProgress, onChunk, timeout })` — per-call callbacks next to the shared refs. `timeout` (also on `map()` and the pool) aborts that run with a `TimeoutError` (`code: 'TIMEOUT'`, `isTimeoutError()`). It does not abort the caller's own `AbortSignal`, and it is not retried.
+- `unwrap: 'shallow' | 'deep'` — `'deep'` copies a tree only when a nested reactive proxy is in it; a plain tree is posted as-is. In dev a `DataCloneError` names the path to the first proxy.
+- `useWorkerComputed(factory, source, { worker, immediate, debounce, cancel, transfer })`. `cancel: 'restart'` terminates the previous worker before the next run (the default `'cooperative'` only aborts `ctx.signal`). `transfer(input)` is the zero-copy list for that source value.
+- `defineWorkerHandler(handler, { init })` / `defineWorkerOperations(ops, { init })` — `init` runs once before any `run`. Pass `ready: true` to `useWorker` / `useSharedWorker` / the pool so `warmup()` and `run()` wait for the `ready` message. `ctx.reportChunk(chunk, transfer)` can move a buffer out with the chunk.
+- `streaming: true` keeps every chunk. `streaming: { highWaterMark: N }` keeps the last N.
+- Pool: `idleTimeout` (default `false` on a pool; `useWorker()` still idles out after 30s unless `idleTimeout: false`), `hardCancelOnAbort` (also per call; a parallel abort terminates the thread only when no other run is still alive), `affinity` / `affinityMode`, `retries` / `retryDelay` / `cache` / `timeout` / `ready`. `map(items, { batchSize, onItemProgress, abortRestOnError })` — `batchSize` sends one message per chunk of items, `onItemProgress(index, value)` reports each item, and `abortRestOnError` stops the rest after the first failure (the rejection is that failure, not a later abort). `warmup()` creates slots one frame apart and, with `ready: true`, waits for `init`.
 - `chunks` is notified in coalesced batches: once per animation frame while the tab is visible, by a 50 ms timer while it is hidden.
 - The result cache key is `JSON.stringify(input)` plus the operation name: inputs that differ only in non-serializable parts share an entry.
 

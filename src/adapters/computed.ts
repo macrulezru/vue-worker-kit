@@ -3,11 +3,19 @@ import type { WorkerError } from '../errors'
 import { useWorker, type UseWorkerOptions, type UseWorkerReturn } from '../useWorker'
 import type { WorkerModuleInput, WorkerModuleOutput } from '../types'
 
-export interface UseWorkerComputedOptions {
+export interface UseWorkerComputedOptions<In = unknown> {
   /** Milliseconds to wait after the source stops changing before firing the worker. Default `0`. */
   debounce?: number
   worker?: UseWorkerOptions
   immediate?: boolean
+  /**
+   * `cooperative` (default) only aborts `ctx.signal`. A synchronous handler keeps the CPU
+   * until it yields. `restart` terminates that worker before the next run, so the stale
+   * computation actually stops.
+   */
+  cancel?: 'cooperative' | 'restart'
+  /** Zero-copy list for the value `source()` just produced. */
+  transfer?: (input: In) => Transferable[]
 }
 
 export interface WorkerComputedResult<Out> {
@@ -25,11 +33,12 @@ export interface WorkerComputedResult<Out> {
 export function useWorkerComputed<TModule>(
   factory: () => Worker,
   source: () => WorkerModuleInput<TModule>,
-  options: UseWorkerComputedOptions = {},
+  options: UseWorkerComputedOptions<WorkerModuleInput<TModule>> = {},
 ): WorkerComputedResult<WorkerModuleOutput<TModule>> {
   const debounceMs = options.debounce ?? 0
   const immediate = options.immediate ?? true
-  const { run, isRunning, error } = useWorker<TModule>(
+  const cancelMode = options.cancel ?? 'cooperative'
+  const { run, isRunning, error, terminate } = useWorker<TModule>(
     factory,
     options.worker,
   ) as unknown as UseWorkerReturn<WorkerModuleInput<TModule>, WorkerModuleOutput<TModule>>
@@ -43,11 +52,17 @@ export function useWorkerComputed<TModule>(
   function fire(input: WorkerModuleInput<TModule>): void {
     debounceTimer = undefined
     previousController?.abort() // cooperative — only sets ctx.signal, doesn't force-terminate
+    // Kill the previous worker before posting the next run, so terminate() cannot
+    // dispose the request we are about to send.
+    if (cancelMode === 'restart') terminate()
     const controller = new AbortController()
     previousController = controller
     const myGeneration = ++generation
 
-    run(input, { signal: controller.signal }).then(
+    run(input, {
+      signal: controller.signal,
+      transfer: options.transfer?.(input),
+    }).then(
       (result) => {
         if (myGeneration !== generation) return // superseded by a newer run — drop silently
         value.value = result

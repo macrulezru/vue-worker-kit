@@ -28,6 +28,12 @@ export interface UseWorkerOptions
   hardCancelOnAbort?: boolean
   /** Cache options for memoization. */
   cache?: UseWorkerCacheOptions
+  /**
+   * Wait for the worker's `ready` message (posted after `defineWorkerHandler`'s `init`)
+   * before `warmup()` resolves and before each `run()`. Without `init` the message never
+   * arrives, so leave this off.
+   */
+  ready?: boolean
 }
 
 export interface UseWorkerCommon {
@@ -104,8 +110,10 @@ export function useWorker<TModule>(
       worker = factory() as unknown as WorkerLike
       client = createWorkerClient(worker, () => {
         clearIdleTimer()
+        const crashed = worker
         worker = null
         client = null
+        crashed?.terminate()
       })
     }
     return client
@@ -122,10 +130,16 @@ export function useWorker<TModule>(
     unwrap: options.unwrap,
     hardCancel: hardCancelOnAbort ? terminate : undefined,
     onSettled: scheduleIdleTimer,
+    prepareClient: options.ready
+      ? async () => {
+          await ensureClient().whenReady()
+        }
+      : undefined,
   })
 
   async function warmup(): Promise<void> {
-    ensureClient()
+    const active = ensureClient()
+    if (options.ready) await active.whenReady()
   }
 
   function call(name: string, input: unknown, runOptions: RunOptions = {}): Promise<unknown> {

@@ -5,6 +5,8 @@ export interface RunRequestMessage {
   readonly id: WorkerRequestId
   readonly input: unknown
   readonly op?: string
+  /** When set, `input` is an array and the worker runs the handler once per element. */
+  readonly batch?: boolean
 }
 
 export interface CancelRequestMessage {
@@ -51,6 +53,14 @@ export interface ProgressResponseMessage {
   readonly type: 'progress'
   readonly id: WorkerRequestId
   readonly value: number
+  /** Index inside a batched run. Absent for a normal single-input run. */
+  readonly item?: number
+}
+
+/** Posted once, after an optional `init`, before any `run` is handled. */
+export interface ReadyMessage {
+  readonly type: 'ready'
+  readonly error?: SerializedError
 }
 
 export interface ChunkResponseMessage {
@@ -78,6 +88,7 @@ export interface WorkerLike {
   terminate(): void
   onmessage: ((event: MessageEvent) => void) | null
   onerror: ((event: ErrorEvent) => void) | null
+  onmessageerror?: ((event: MessageEvent) => void) | null
 }
 
 /** Minimal structural subset of `DedicatedWorkerGlobalScope` — the worker-side counterpart of `WorkerLike`. */

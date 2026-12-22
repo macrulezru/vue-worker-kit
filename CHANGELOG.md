@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- `RunOptions.timeout` (also `WorkerMapOptions.timeout` and pool runs). The run rejects with a `WorkerError` named `TimeoutError` and `code: 'TIMEOUT'` (`isTimeoutError()`, `createTimeoutError()`). The caller's `AbortSignal` is left alone, and a timeout is not retried.
+- `defineWorkerHandler(handler, { init })` and the same option on `defineWorkerOperations()`. `init` runs once before any `run`; the worker posts `{ type: 'ready' }` or `{ type: 'ready', error }`. `ready: true` on `useWorker()`, `useSharedWorker()` and the pool makes `warmup()` / `run()` wait for that message. On a `SharedWorker`, `init` runs once per connected port.
+- `ctx.reportChunk(chunk, transfer)` moves transferable objects with the chunk. `streaming: { highWaterMark }` keeps only the last N chunks; `streaming: true` stays unbounded.
+- `useWorkerComputed` options `cancel: 'cooperative' | 'restart'` (default `'cooperative'`) and `transfer(input)`. `'restart'` aborts the previous controller and terminates that worker before the next `run()`.
+- Pool `map()`: `batchSize` (default `1`) posts one `batch` message for several items and keeps result order; `onItemProgress(index, value)`; `abortRestOnError` aborts the rest after the first item failure and rejects with that failure.
+- Pool parity with a single worker: `retries`, `retryDelay`, `cache`, `timeout`, `ready`. `warmup()` creates one slot per frame and, when `ready` is set, resolves after every slot's `init`.
+- Cache: `cache.key(input, op)`. A stored `undefined` is a hit. `createResultCache` is internal; `createCacheKey()` is unchanged.
+
+### Changed
+
+- The default pool size is `Math.max(1, navigator.hardwareConcurrency - 1)`. One logical core stays with the UI. The SSR fallback is still `4`.
+- `retries` together with a non-empty `transfer` list fails immediately with `WorkerError` `code: 'RETRIES_WITH_TRANSFER'`, before anything is posted. A detached buffer cannot be sent again.
+- The result cache stores and returns `structuredClone` copies. Mutating a hit does not change the next read. Values that cannot be cloned are not stored; the run's own return value is still delivered.
+- The default cache key no longer fails the run when `JSON.stringify` throws (`BigInt`, a cycle). That call skips the cache. A custom `key` that throws still rejects the run.
+- `cancel()` in `parallel` mode also aborts a run that was started with its own `AbortSignal`. The caller's signal is not aborted.
+- `hardCancelOnAbort` terminates the worker only when no other non-aborted run is still using it, so one parallel abort does not dispose its siblings. `latest` still terminates the superseded run: that abort happens before the next run is posted.
+- `unwrap: 'deep'` returns the same object when the tree contains no Vue proxy. A nested proxy is still copied, including through a cycle.
+- `useWorker()` `idleTimeout` stays `30000`. Pass `false` for a stateful worker that must stay alive. The pool default remains `false`.
+
+### Fixed
+
+- A `SharedWorker` `error` event rejects pending runs on that tab and drops the dead client, so the next `run()` connects again.
+- `messageerror` (a message that could not be deserialized) rejects pending runs with `Worker message could not be deserialized` and, for `useWorker()`, terminates the crashed worker.
+- `useWorker()` crash handling terminates the worker thread after dropping the client, without replacing the crash error.
+- `progress` and `chunks` reset at the start of each retry attempt.
+
 ## [0.3.1] - 2026-10-21
 
 ### Fixed
@@ -125,5 +155,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Found before this ever shipped, while writing tests**: `run()` wrapped *any* non-abort rejection — including `WorkerUnavailableError` — into a generic `WorkerError`, so the documented SSR-detection type never actually reached calling code as itself. Now propagates unwrapped and unretried, the same way `AbortError` does.
+- **Found before this ever shipped, while writing tests**: `run()` wrapped _any_ non-abort rejection — including `WorkerUnavailableError` — into a generic `WorkerError`, so the documented SSR-detection type never actually reached calling code as itself. Now propagates unwrapped and unretried, the same way `AbortError` does.
 - **Found before this ever shipped, via a real bug hit while building the demo**: `pool.terminate()` reset `busyCount` synchronously, but already-dispatched tasks settling afterward (via the client's own async rejection) decremented it a second time, driving it negative. Guarded with a `terminated` flag that suppresses the redundant bookkeeping without swallowing the task's own rejection.

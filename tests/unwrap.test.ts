@@ -75,6 +75,11 @@ describe('deep unwrapping (I)', () => {
     expect(() => structuredClone(copy)).not.toThrow()
   })
 
+  test('a plain tree with no proxy is returned as the same object', () => {
+    const source = { items: [{ id: 1 }, { id: 2 }] }
+    expect(unwrapInput(source, 'deep')).toBe(source)
+  })
+
   test('non-plain values such as Date and typed arrays are left as they are', () => {
     const when = new Date(0)
     const bytes = new Uint8Array([1, 2])
